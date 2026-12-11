@@ -7,8 +7,19 @@ use MediaWiki\Config\Config;
 use MediaWiki\Extension\ChatIntegration\IChatClient;
 use MediaWiki\Http\HttpRequestFactory;
 use Psr\Log\LoggerInterface;
+use Wikimedia\ObjectCache\WANObjectCache;
 
 class BridgeClient {
+
+	/** Seconds the connections reported by the bridge are cached */
+	protected const CONNECTIONS_TTL = 300;
+
+	/** Seconds an unreachable bridge is not asked again */
+	protected const CONNECTIONS_FAILURE_TTL = 30;
+
+	protected const STATUS_TIMEOUT = 5;
+
+	protected const STATUS_CONNECT_TIMEOUT = 2;
 
 	private array $implementedClients = [];
 
@@ -19,12 +30,14 @@ class BridgeClient {
 	 * @param HttpRequestFactory $requestFactory
 	 * @param array $possibleClients
 	 * @param LoggerInterface $logger
+	 * @param WANObjectCache|null $cache
 	 */
 	public function __construct(
 		private readonly Config $config,
 		private readonly HttpRequestFactory $requestFactory,
 		array $possibleClients,
-		private readonly LoggerInterface $logger
+		private readonly LoggerInterface $logger,
+		private readonly ?WANObjectCache $cache = null
 	) {
 		foreach ( $possibleClients as $client ) {
 			$this->implementedClients[$client->getKey()] = $client;
@@ -55,29 +68,23 @@ class BridgeClient {
 	}
 
 	/**
+	 * Called on every request (e.g. from `SetupAfterCache`), so it must not hit the bridge
+	 * each time: the connections reported by the bridge are cached, see `getConnections()`.
+	 *
 	 * @return IChatClient[]
-	 * @throws Exception
 	 */
 	public function getAvailableClients(): array {
 		if ( $this->availableClients === null ) {
-			$bridgeConfig = $this->config->get( 'ChatIntegrationBridge' );
-			if ( !is_array( $bridgeConfig ) ) {
-				return [];
-			}
-			try {
-				$response = $this->status();
-			} catch ( Exception $ex ) {
-				return [];
-			}
 			$this->availableClients = [];
+			if ( !$this->implementedClients || !$this->isConfigured() ) {
+				return $this->availableClients;
+			}
 			$keys = array_intersect(
 				array_keys( $this->implementedClients ),
-				$response['connections'] ?? []
+				$this->getConnections()
 			);
 			foreach ( $keys as $key ) {
-				if ( isset( $this->implementedClients[$key] ) ) {
-					$this->availableClients[$key] = $this->implementedClients[$key];
-				}
+				$this->availableClients[$key] = $this->implementedClients[$key];
 			}
 		}
 
@@ -85,11 +92,68 @@ class BridgeClient {
 	}
 
 	/**
+	 * @return bool
+	 */
+	public function isConfigured(): bool {
+		$bridgeConfig = $this->config->get( 'ChatIntegrationBridge' );
+		return is_array( $bridgeConfig ) && !empty( $bridgeConfig['url'] );
+	}
+
+	/**
+	 * Keys of the connections the bridge reports, cached for `CONNECTIONS_TTL` seconds
+	 * (`CONNECTIONS_FAILURE_TTL` if the bridge can not be reached)
+	 *
+	 * @return string[]
+	 */
+	private function getConnections(): array {
+		if ( !$this->cache ) {
+			return $this->fetchConnections();
+		}
+		return $this->cache->getWithSetCallback(
+			$this->cache->makeKey( 'chatintegration-bridge-connections' ),
+			static::CONNECTIONS_TTL,
+			function ( $oldValue, &$ttl ) {
+				try {
+					return $this->fetchConnections( true );
+				} catch ( Exception $e ) {
+					$ttl = static::CONNECTIONS_FAILURE_TTL;
+					return [];
+				}
+			}
+		);
+	}
+
+	/**
+	 * @param bool $throw
+	 * @return string[]
+	 * @throws Exception If `$throw` is set and the bridge can not be reached
+	 */
+	private function fetchConnections( bool $throw = false ): array {
+		try {
+			$response = $this->request( 'GET', '/status', [
+				'timeout' => static::STATUS_TIMEOUT,
+				'connectTimeout' => static::STATUS_CONNECT_TIMEOUT,
+			] );
+		} catch ( Exception $e ) {
+			if ( $throw ) {
+				throw $e;
+			}
+			return [];
+		}
+		return array_values( array_filter( (array)( $response['connections'] ?? [] ), 'is_string' ) );
+	}
+
+	/**
+	 * Uncached, e.g. for health checks
+	 *
 	 * @return array
 	 * @throws Exception
 	 */
 	public function status(): array {
-		return $this->request( 'GET', '/status' );
+		return $this->request( 'GET', '/status', [
+			'timeout' => static::STATUS_TIMEOUT,
+			'connectTimeout' => static::STATUS_CONNECT_TIMEOUT,
+		] );
 	}
 
 	/**
