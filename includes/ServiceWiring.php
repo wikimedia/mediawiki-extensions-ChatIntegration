@@ -27,7 +27,8 @@ return [
 			$services->getMainConfig(),
 			$services->getHttpRequestFactory(),
 			$possibleClients,
-			LoggerFactory::getInstance( 'ChatIntegration.BridgeClient' )
+			LoggerFactory::getInstance( 'ChatIntegration.BridgeClient' ),
+			$services->getMainWANObjectCache()
 		);
 	},
 	'ChatIntegration.ChatClientUsernameProvider' => static function ( MediaWikiServices $services ) {
